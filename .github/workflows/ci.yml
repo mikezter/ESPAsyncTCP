@@ -39,3 +39,13 @@ jobs:
 
       - name: Build SyncClient example
         run: python -m platformio ci -l . --board esp12e examples/SyncClient
+
+  host-tests:
+    name: Host tests (ASan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Run host tests
+        run: VERBOSE=1 test/host/run.sh
