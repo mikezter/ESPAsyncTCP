@@ -149,11 +149,15 @@ class AsyncClient {
     uint32_t _rx_since_timeout;
     uint32_t _ack_timeout;
     uint16_t _connect_port;
+    // The pcb of a connect() that lwIP has not answered yet (_pcb is set only once
+    // connected); its callbacks point at this client until then
+    tcp_pcb* _connecting_pcb;
     u8_t _recv_pbuf_flags;
     std::shared_ptr<ACErrorTracker> _errorTracker;
 
     void _close();
     void _abort_pcb();
+    void _cancel_connect();
     void _resetErrorTracker();
     void _connected(std::shared_ptr<ACErrorTracker>& closeAbort, void* pcb, err_t err);
     void _error(err_t err);
