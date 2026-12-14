@@ -212,6 +212,7 @@ AsyncClient::AsyncClient(tcp_pcb* pcb):
   , _rx_since_timeout(0)
   , _ack_timeout(ASYNC_MAX_ACK_TIME)
   , _connect_port(0)
+  , _connecting_pcb(NULL)
   , _recv_pbuf_flags(0)
   , _errorTracker(NULL)
   , prev(NULL)
@@ -243,6 +244,8 @@ void AsyncClient::_resetErrorTracker(){
 AsyncClient::~AsyncClient(){
   if(_pcb)
     _close();
+  // lwIP would call back into the freed client on the SYN-ACK or the connect timeout
+  _cancel_connect();
 
   _errorTracker->clearClient();
 }
@@ -255,6 +258,19 @@ inline void clearTcpCallbacks(tcp_pcb* pcb){
       tcp_poll(pcb, NULL, 0);
 }
 
+// Drops a connect() lwIP has not answered yet, without callbacks
+void AsyncClient::_cancel_connect(){
+  tcp_pcb* pcb = _connecting_pcb;
+  if(!pcb)
+    return;
+  _connecting_pcb = NULL;
+  _connect_port = 0;
+  clearTcpCallbacks(pcb);
+  // In SYN_SENT tcp_close() frees the pcb at once; tcp_abort() would also send a RST
+  if(tcp_close(pcb) != ERR_OK)
+    tcp_abort(pcb);
+}
+
 #if ASYNC_TCP_SSL_ENABLED
 bool AsyncClient::connect(IPAddress ip, uint16_t port, bool secure){
   return connect(ip, port, secure, NULL);
@@ -264,7 +280,7 @@ bool AsyncClient::connect(IPAddress ip, uint16_t port, bool secure, const char *
 #else
 bool AsyncClient::connect(IPAddress ip, uint16_t port){
 #endif
-  if (_pcb) //already connected
+  if (_pcb || _connecting_pcb) //already connected or connecting
     return false;
   IPAddress addr;
   addr = ip;
@@ -297,10 +313,19 @@ bool AsyncClient::connect(IPAddress ip, uint16_t port){
   tcp_err(pcb, &_s_error);
   // Set until _connected() or _error(), so close() can defer to the new connection
   _connect_port = port;
-  size_t err = tcp_connect(pcb, addr, port,(tcp_connected_fn)&_s_connected);
-  if (ERR_OK != err)
+  err_t err = tcp_connect(pcb, addr, port,(tcp_connected_fn)&_s_connected);
+  if (ERR_OK != err) {
     _connect_port = 0;
-  return (ERR_OK == err);
+    // The pcb is still ours. tcp_connect() may have taken a local port without
+    // registering the pcb; clear it so tcp_close() does not look for it in tcp_bound_pcbs.
+    clearTcpCallbacks(pcb);
+    pcb->local_port = 0;
+    if (tcp_close(pcb) != ERR_OK)
+      tcp_abort(pcb);
+    return false;
+  }
+  _connecting_pcb = pcb;
+  return true;
 }
 
 #if ASYNC_TCP_SSL_ENABLED
@@ -308,7 +333,7 @@ bool AsyncClient::connect(const char* host, uint16_t port, bool secure){
 #else
 bool AsyncClient::connect(const char* host, uint16_t port){
 #endif
-  if (_pcb) //already connected
+  if (_pcb || _connecting_pcb) //already connected or connecting
     return false;
   IPAddress addr;
   // A new attempt starts without a close request left from an old connection
@@ -339,6 +364,7 @@ AsyncClient& AsyncClient::operator=(const AsyncClient& other){
     ASYNC_TCP_DEBUG("operator=[%u]: Abandoned _pcb(0x%" PRIXPTR ") forced close.\n", getConnectionId(), uintptr_t(_pcb));
     _close();
   }
+  _cancel_connect();
   _errorTracker = other._errorTracker;
 
   // I am confused when "other._pcb" falls out of scope the destructor will
@@ -521,6 +547,7 @@ void AsyncClient::_connected(std::shared_ptr<ACErrorTracker>& errorTracker, void
   // Based on that wording and emoji lets just handle it now.
   // After all, the API does allow for an err != ERR_OK.
   _connect_port = 0;
+  _connecting_pcb = NULL;
   if(NULL == pcb || ERR_OK != err) {
     ASYNC_TCP_DEBUG("_connected[%u]:%s err: %s(%ld)\n", errorTracker->getConnectionId(), ((NULL == pcb) ? " NULL == pcb!," : ""), errorToString(err), err);
     errorTracker->setCloseError(err);
@@ -590,7 +617,9 @@ void AsyncClient::_close(){
 }
 
 void AsyncClient::_error(err_t err) {
+  // lwIP has freed the pcb already, also one still connecting
   _connect_port = 0;
+  _connecting_pcb = NULL;
   ASYNC_TCP_DEBUG("_error[%u]:%s err: %s(%ld)\n", getConnectionId(), ((NULL == _pcb) ? " NULL == _pcb!," : ""), errorToString(err), err);
   if(_pcb){
 #if ASYNC_TCP_SSL_ENABLED
@@ -1074,6 +1103,8 @@ bool AsyncClient::connected(){
 }
 
 bool AsyncClient::connecting(){
+  if (_connecting_pcb)
+    return true;
   if (!_pcb)
     return false;
   return _pcb->state > 0 && _pcb->state < 4;
